@@ -10,7 +10,20 @@
 # 1. SETUP
 # ==========================================
 $AppVersion = "5.0.3"
-$ErrorActionPreference = "SilentlyContinue"
+
+# --- CENTRALIZED CONFIGURATION ---
+$script:Config = @{
+    GitHubRepo    = "ios12checker/Windows-Maintenance-Tool"
+    UpdateUrl     = "https://raw.githubusercontent.com/ios12checker/Windows-Maintenance-Tool/main/WMT-GUI.ps1"
+    Winapp2Url    = "https://cdn.jsdelivr.net/gh/MoscaDotTo/Winapp2@master/Winapp2.ini"
+    HostsMirrors  = @(
+        "https://o0.pages.dev/Lite/hosts.win",
+        "https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/hosts.win"
+    )
+    MasUrl                = "https://get.activated.win"
+    UltimatePowerPlanGuid = "e9a42b02-d5df-448d-aa00-03f14749eb61"
+}
+
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
@@ -94,11 +107,18 @@ function Get-Ctrl { param($Name) return $window.FindName($Name) }
 
 function Write-GuiLog {
     param($Msg)
+    $timestamp = (Get-Date).ToString('HH:mm')
+    # GUI log
     $lb = Get-Ctrl "LogBox"
     if ($lb) {
-        $lb.AppendText("[$((Get-Date).ToString('HH:mm'))] $Msg`n")
+        $lb.AppendText("[$timestamp] $Msg`n")
         $lb.ScrollToEnd()
     }
+    # File log
+    try {
+        $logFile = Join-Path (Get-DataPath) "wmt.log"
+        Add-Content -Path $logFile -Value "[$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))] $Msg" -ErrorAction SilentlyContinue
+    } catch {}
 }
 
 function Invoke-UiCommand {
@@ -164,6 +184,94 @@ function Show-TextDialog {
     $f.Controls.Add($btn)
 
     $f.ShowDialog() | Out-Null
+}
+
+# --- THEMED UI HELPERS ---
+function New-ThemedForm {
+    param(
+        [string]$Title = "Dialog",
+        [int]$Width = 600,
+        [int]$Height = 420,
+        [switch]$FixedSize
+    )
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = $Title
+    $f.Size = New-Object System.Drawing.Size($Width, $Height)
+    $f.StartPosition = "CenterScreen"
+    $f.BackColor = [System.Drawing.Color]::FromArgb(32, 32, 32)
+    $f.ForeColor = "White"
+    if ($FixedSize) {
+        $f.FormBorderStyle = "FixedDialog"
+        $f.MaximizeBox = $false
+    }
+    return $f
+}
+
+function New-ThemedButton {
+    param(
+        [string]$Text,
+        [int]$X, [int]$Y,
+        [int]$Width = 100, [int]$Height = 35,
+        [string]$Color = "DimGray"
+    )
+    $btn = New-Object System.Windows.Forms.Button
+    $btn.Text = $Text
+    $btn.Location = New-Object System.Drawing.Point($X, $Y)
+    $btn.Size = New-Object System.Drawing.Size($Width, $Height)
+    $btn.BackColor = $Color
+    $btn.ForeColor = "White"
+    $btn.FlatStyle = "Flat"
+    return $btn
+}
+
+function New-ThemedLabel {
+    param(
+        [string]$Text,
+        [int]$X, [int]$Y,
+        [string]$Color = "LightGray",
+        [switch]$AutoSize
+    )
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Text = $Text
+    $lbl.Location = New-Object System.Drawing.Point($X, $Y)
+    $lbl.ForeColor = $Color
+    if ($AutoSize) { $lbl.AutoSize = $true }
+    return $lbl
+}
+
+function New-ThemedTextBox {
+    param(
+        [int]$X, [int]$Y,
+        [int]$Width = 540,
+        [string]$DefaultText = ""
+    )
+    $tb = New-Object System.Windows.Forms.TextBox
+    $tb.Location = New-Object System.Drawing.Point($X, $Y)
+    $tb.Width = $Width
+    $tb.BackColor = [System.Drawing.Color]::FromArgb(40, 40, 40)
+    $tb.ForeColor = "White"
+    $tb.Text = $DefaultText
+    return $tb
+}
+
+# --- SYSTEM RESTORE POINT ---
+function New-WmtRestorePoint {
+    param([string]$Description = "WMT Backup")
+    Write-GuiLog "Creating system restore point..."
+    try {
+        Enable-ComputerRestore -Drive "$env:SystemDrive\" -ErrorAction SilentlyContinue
+        Checkpoint-Computer -Description $Description -RestorePointType MODIFY_SETTINGS -ErrorAction Stop
+        Write-GuiLog "Restore point created successfully."
+        return $true
+    } catch {
+        Write-GuiLog "WARNING: Could not create restore point: $($_.Exception.Message)"
+        $continue = [System.Windows.MessageBox]::Show(
+            "Failed to create restore point.`n$($_.Exception.Message)`n`nContinue anyway?",
+            "Restore Point Warning",
+            [System.Windows.MessageBoxButton]::YesNo,
+            [System.Windows.MessageBoxImage]::Warning)
+        return ($continue -eq "Yes")
+    }
 }
 
 # --- SETTINGS MANAGER ---
@@ -293,14 +401,14 @@ function Start-UpdateCheckBackground {
 
     # 2. Start Background Thread (Runspace)
     $script:UpdateRunspace = [PowerShell]::Create().AddScript({
-        param($CurrentVer)
+        param($CurrentVer, $UpdateUrl)
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        
+
         $jobRes = @{ Status = "Failed"; RemoteVersion = "0.0"; Content = ""; Error = "" }
 
         try {
             $time = Get-Date -Format "yyyyMMddHHmmss"
-            $url  = "https://raw.githubusercontent.com/ios12checker/Windows-Maintenance-Tool/main/WMT-GUI.ps1?t=$time"
+            $url  = "$UpdateUrl`?t=$time"
             
             # Shorter timeout for UI responsiveness
             $req = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 10
@@ -321,7 +429,7 @@ function Start-UpdateCheckBackground {
             $jobRes.Error = $_.Exception.Message
         }
         return $jobRes
-    }).AddArgument($localVersionStr)
+    }).AddArgument($localVersionStr).AddArgument($script:Config.UpdateUrl)
 
     $script:UpdateAsyncResult = $script:UpdateRunspace.BeginInvoke()
 
@@ -374,11 +482,26 @@ function Start-UpdateCheckBackground {
                             
                             if ($mbRes -eq [System.Windows.MessageBoxResult]::Yes) {
                                 $remoteContent = $jobResult.Content
+
+                                # Integrity check: verify the downloaded content is a valid WMT script
+                                if ($remoteContent -notmatch '\$AppVersion\s*=\s*"\d+(\.\d+)+"') {
+                                    [System.Windows.MessageBox]::Show("Update aborted: downloaded file does not appear to be a valid WMT script.", "Update Error", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error) | Out-Null
+                                    return
+                                }
+
                                 $backupName = "$(Split-Path $PSCommandPath -Leaf).bak"
                                 $backupPath = Join-Path (Get-DataPath) $backupName
                                 Copy-Item -Path $PSCommandPath -Destination $backupPath -Force
                                 Set-Content -Path $PSCommandPath -Value $remoteContent -Encoding UTF8
-                                
+
+                                # Verify the file was written correctly
+                                $writtenContent = Get-Content -Path $PSCommandPath -Raw
+                                if ($writtenContent.Length -ne $remoteContent.Length) {
+                                    Copy-Item -Path $backupPath -Destination $PSCommandPath -Force
+                                    [System.Windows.MessageBox]::Show("Update aborted: file integrity check failed. Backup restored.", "Update Error", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Error) | Out-Null
+                                    return
+                                }
+
                                 [System.Windows.MessageBox]::Show("Update complete! Restarting...", "Updated", [System.Windows.MessageBoxButton]::OK, [System.Windows.MessageBoxImage]::Information) | Out-Null
                                 Start-Process powershell.exe -ArgumentList "-File `"$PSCommandPath`""
                                 $window.Close()
@@ -429,7 +552,7 @@ function Start-RegClean {
         $bkFile = "$bkDir\Backup_$(Get-Date -F 'yyyyMMdd_HHmm').reg"
         reg export "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall" $bkFile /y | Out-Null
         $keys = Get-ChildItem HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall | Where-Object { $_.PSChildName -match 'IE40|IE4Data|DirectDrawEx|DXM_Runtime|SchedulingAgent' }
-        if ($keys) { foreach ($k in $keys) { Remove-Item $k.PSPath -Recurse -Force; Write-Output "Removed: $($k.PSChildName)" } } else { Write-Output "No obsolete keys found." }
+        if ($keys) { foreach ($k in $keys) { Remove-Item $k.PSPath -Recurse -Force -ErrorAction SilentlyContinue; Write-Output "Removed: $($k.PSChildName)" } } else { Write-Output "No obsolete keys found." }
         Write-Output "Backup saved to: $bkFile"
     } "Cleaning Registry..."
 }
@@ -670,10 +793,7 @@ function Invoke-HostsUpdate {
         }
 
         # 2. DOWNLOAD HOSTS FILE
-        $mirrors = @(
-            "https://o0.pages.dev/Lite/hosts.win",
-            "https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/hosts.win"
-        )
+        $mirrors = $script:Config.HostsMirrors
         $adBlockContent = $null
         foreach ($mirror in $mirrors) {
             try {
@@ -685,11 +805,15 @@ function Invoke-HostsUpdate {
                 Write-GuiLog "Downloading from $mirror..."
                 $tempContent = $wc.DownloadString($mirror)
                 
-                # SAFETY CHECK: Ensure file is valid (> 1KB)
-                if ($tempContent.Length -gt 1024) { 
+                # SAFETY CHECK: Ensure file is valid (> 1KB and starts with hosts comment)
+                if ($tempContent.Length -gt 1024 -and $tempContent -match '^\s*(#|0\.0\.0\.0|127\.0\.0\.1)') {
                     $adBlockContent = $tempContent
                     Write-Output "Download complete ($([math]::Round($adBlockContent.Length / 1KB, 2)) KB)"
-                    break 
+                    break
+                } elseif ($tempContent.Length -le 1024) {
+                    Write-Output "Mirror returned too small file: $mirror"
+                } else {
+                    Write-Output "Mirror returned invalid hosts content: $mirror"
                 }
             } catch { 
                 Write-Output "Mirror failed: $mirror" 
@@ -980,7 +1104,7 @@ function Get-Winapp2Rules {
             $client = New-Object System.Net.Http.HttpClient
             $client.Timeout = [TimeSpan]::FromSeconds(15)
             
-            $url = "https://cdn.jsdelivr.net/gh/MoscaDotTo/Winapp2@master/Winapp2.ini"
+            $url = $script:Config.Winapp2Url
             $response = $client.GetAsync($url).Result
             if ($response.IsSuccessStatusCode) {
                 $contentBytes = $response.Content.ReadAsByteArrayAsync().Result
@@ -997,7 +1121,7 @@ function Get-Winapp2Rules {
         try { 
             $cachedRules = Get-Content $cachePath -Raw | ConvertFrom-Json
             if ($cachedRules.Count -gt 5) { return $cachedRules }
-        } catch {}
+        } catch { Write-GuiLog "Cache read failed, rebuilding..." }
     }
 
     # --- 4. PARSE INI ---
@@ -1136,7 +1260,7 @@ function Get-Winapp2Rules {
         }
     }
 
-    try { $finalList | ConvertTo-Json -Depth 5 | Set-Content $cachePath -Force } catch {}
+    try { $finalList | ConvertTo-Json -Depth 5 | Set-Content $cachePath -Force } catch { Write-GuiLog "Warning: Could not save Winapp2 cache." }
     
     return $finalList
 }
@@ -1251,7 +1375,7 @@ function Show-AdvancedCleanupSelection {
                 }
             } elseif ($InteractiveMode) { $shouldDownload = $true }
 
-            try { $winRules = Get-Winapp2Rules -Download:$shouldDownload; $allRules += $winRules } catch {}
+            try { $winRules = Get-Winapp2Rules -Download:$shouldDownload; $allRules += $winRules } catch { Write-GuiLog "Warning: Winapp2 rules load failed: $($_.Exception.Message)" }
             if ($mainPanel.Controls.Count -gt 0) { $mainPanel.Controls.RemoveAt(0) }
         }
 
@@ -1976,6 +2100,15 @@ function Invoke-RegistryTask {
     if ($Action -eq "DeepClean") {
         $selectedScans = Show-RegScanSelection
         if (-not $selectedScans) { return }
+
+        # Offer to create a restore point before registry modifications
+        $rpChoice = [System.Windows.MessageBox]::Show(
+            "Create a system restore point before scanning?`nThis is recommended as a safety net.",
+            "Restore Point", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+        if ($rpChoice -eq "Yes") {
+            $rpOk = New-WmtRestorePoint -Description "WMT Registry Cleanup"
+            if (-not $rpOk) { return }
+        }
 
         # Progress UI
         $pForm = New-Object System.Windows.Forms.Form; $pForm.Text="Scanning Registry"; $pForm.Size="500,120"; $pForm.StartPosition="CenterScreen"; $pForm.ControlBox=$false
@@ -2967,7 +3100,7 @@ function Invoke-FirewallDefaults {
 function Invoke-FirewallPurge {
     $confirm = [System.Windows.MessageBox]::Show("Delete ALL firewall rules? This is destructive.", "Delete All Rules", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning)
     if ($confirm -ne "Yes") { return }
-    Invoke-UiCommand { Remove-NetFirewallRule -All } "Deleting all firewall rules..."
+    Invoke-UiCommand { Remove-NetFirewallRule -All -ErrorAction SilentlyContinue } "Deleting all firewall rules..."
 }
 
 # --- DRIVER TOOLS ---
@@ -3108,7 +3241,7 @@ function Invoke-DriverUpdates {
         param($value,$msg)
         $path = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching"
         if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
-        Set-ItemProperty -Path $path -Name "SearchOrderConfig" -Value $value -Type DWord
+        Set-ItemProperty -Path $path -Name "SearchOrderConfig" -Value $value -Type DWord -ErrorAction SilentlyContinue
         Write-Output $msg
     } "Updating driver update policy..." -ArgumentList $value, $msg
 }
@@ -3121,7 +3254,7 @@ function Invoke-DeviceMetadata {
         param($value,$msg)
         $path = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata"
         if (-not (Test-Path $path)) { New-Item -Path $path -Force | Out-Null }
-        Set-ItemProperty -Path $path -Name "PreventDeviceMetadataFromNetwork" -Value $value -Type DWord
+        Set-ItemProperty -Path $path -Name "PreventDeviceMetadataFromNetwork" -Value $value -Type DWord -ErrorAction SilentlyContinue
         Write-Output $msg
     } "Updating device metadata policy..." -ArgumentList $value, $msg
 }
@@ -3720,9 +3853,22 @@ function Invoke-MASActivation {
     $masInput = [Microsoft.VisualBasic.Interaction]::InputBox("Type YES, I UNDERSTAND to download and run MAS from massgrave.dev", "MAS Activation Confirmation", "")
     if ($masInput -ne "YES, I UNDERSTAND") { return }
     Invoke-UiCommand {
-        $scriptContent = Invoke-RestMethod -Uri "https://get.activated.win"
-        Invoke-Expression -Command $scriptContent
-        Write-Output "MAS script executed."
+        $tempFile = Join-Path $env:TEMP "mas_activation_$(Get-Date -Format 'yyyyMMddHHmmss').ps1"
+        try {
+            Write-Output "Downloading MAS script..."
+            Invoke-WebRequest -Uri $script:Config.MasUrl -OutFile $tempFile -UseBasicParsing -ErrorAction Stop
+            if (-not (Test-Path $tempFile) -or (Get-Item $tempFile).Length -lt 1KB) {
+                Write-Output "ERROR: Downloaded file is empty or missing."
+                return
+            }
+            Write-Output "Running MAS in isolated process..."
+            Start-Process powershell.exe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$tempFile`"" -Verb RunAs -Wait
+            Write-Output "MAS script executed."
+        } catch {
+            Write-Output "ERROR: $($_.Exception.Message)"
+        } finally {
+            Remove-Item $tempFile -Force -ErrorAction SilentlyContinue
+        }
     } "Running MAS activation..."
 }
 
@@ -3854,6 +4000,270 @@ function Show-RuleDialog {
     $tip = New-Object System.Windows.Forms.ToolTip; $tip.SetToolTip($btn, "Confirm and save this firewall rule")
     if ($f.ShowDialog() -eq "OK") { return @{ Name=$iName.Text; Direction=$iDir.SelectedItem; Action=$iAct.SelectedItem; Protocol=$iProt.SelectedItem; Port=$iPort.Text } }
     return $null
+}
+
+# --- STARTUP MANAGER ---
+function Show-StartupManager {
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = "Startup Manager"
+    $f.Size = "950, 600"
+    $f.StartPosition = "CenterScreen"
+    $f.BackColor = [System.Drawing.ColorTranslator]::FromHtml("#1E1E1E")
+    $f.ForeColor = [System.Drawing.Color]::White
+
+    $dg = New-Object System.Windows.Forms.DataGridView
+    $dg.Dock = "Top"
+    $dg.Height = 450
+    $dg.BackgroundColor = [System.Drawing.ColorTranslator]::FromHtml("#1E1E1E")
+    $dg.ForeColor = [System.Drawing.Color]::White
+    $dg.AutoSizeColumnsMode = "Fill"
+    $dg.AllowUserToAddRows = $false
+    $dg.ReadOnly = $true
+    $dg.SelectionMode = "FullRowSelect"
+    $dg.RowHeadersVisible = $false
+    $dg.DefaultCellStyle.BackColor = [System.Drawing.ColorTranslator]::FromHtml("#2D2D2D")
+    $dg.DefaultCellStyle.ForeColor = [System.Drawing.Color]::White
+    $dg.DefaultCellStyle.SelectionBackColor = [System.Drawing.ColorTranslator]::FromHtml("#264F78")
+    $dg.ColumnHeadersDefaultCellStyle.BackColor = [System.Drawing.ColorTranslator]::FromHtml("#3C3C3C")
+    $dg.ColumnHeadersDefaultCellStyle.ForeColor = [System.Drawing.Color]::White
+    $dg.EnableHeadersVisualStyles = $false
+    $dg.GridColor = [System.Drawing.ColorTranslator]::FromHtml("#3C3C3C")
+
+    [void]$dg.Columns.Add("Name", "Name")
+    [void]$dg.Columns.Add("Source", "Source")
+    [void]$dg.Columns.Add("Command", "Command")
+    [void]$dg.Columns.Add("Status", "Status")
+    [void]$dg.Columns.Add("Publisher", "Publisher")
+    $dg.Columns["Name"].Width = 180
+    $dg.Columns["Source"].Width = 130
+    $dg.Columns["Command"].Width = 350
+    $dg.Columns["Status"].Width = 80
+    $dg.Columns["Publisher"].Width = 150
+
+    # --- COLLECT STARTUP ITEMS ---
+    $startupItems = [System.Collections.ArrayList]::new()
+
+    # Registry Run keys
+    $regPaths = @(
+        @{ Path = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; Source = "Registry (Machine)" }
+        @{ Path = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"; Source = "Registry (Machine, Once)" }
+        @{ Path = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run"; Source = "Registry (User)" }
+        @{ Path = "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"; Source = "Registry (User, Once)" }
+    )
+
+    foreach ($reg in $regPaths) {
+        if (Test-Path $reg.Path) {
+            try {
+                $props = Get-ItemProperty -Path $reg.Path -ErrorAction SilentlyContinue
+                if ($props) {
+                    $props.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' } | ForEach-Object {
+                        $cmd = $_.Value
+                        $publisher = ""
+                        # Try to extract executable path for publisher info
+                        $exePath = if ($cmd -match '^"([^"]+)"') { $matches[1] } elseif ($cmd -match '^(\S+\.exe)') { $matches[1] } else { $null }
+                        if ($exePath -and (Test-Path $exePath -ErrorAction SilentlyContinue)) {
+                            try { $publisher = (Get-Item $exePath -ErrorAction SilentlyContinue).VersionInfo.CompanyName } catch {}
+                        }
+                        [void]$startupItems.Add(@{
+                            Name = $_.Name; Source = $reg.Source; Command = $cmd
+                            Status = "Enabled"; Publisher = $publisher; RegPath = $reg.Path; Type = "Registry"
+                        })
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    # Startup folders
+    $startupFolders = @(
+        @{ Path = [Environment]::GetFolderPath("Startup"); Source = "Startup Folder (User)" }
+        @{ Path = [Environment]::GetFolderPath("CommonStartup"); Source = "Startup Folder (All Users)" }
+    )
+
+    foreach ($folder in $startupFolders) {
+        if (Test-Path $folder.Path) {
+            Get-ChildItem $folder.Path -File -ErrorAction SilentlyContinue | ForEach-Object {
+                $publisher = ""
+                $target = $_.FullName
+                if ($_.Extension -eq ".lnk") {
+                    try {
+                        $shell = New-Object -ComObject WScript.Shell
+                        $shortcut = $shell.CreateShortcut($_.FullName)
+                        $target = $shortcut.TargetPath
+                        if ($target -and (Test-Path $target -ErrorAction SilentlyContinue)) {
+                            $publisher = (Get-Item $target -ErrorAction SilentlyContinue).VersionInfo.CompanyName
+                        }
+                    } catch {}
+                }
+                [void]$startupItems.Add(@{
+                    Name = $_.BaseName; Source = $folder.Source; Command = $target
+                    Status = "Enabled"; Publisher = $publisher; FilePath = $_.FullName; Type = "Folder"
+                })
+            }
+        }
+    }
+
+    # Scheduled tasks with logon trigger
+    try {
+        Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object {
+            $_.Triggers | Where-Object { $_ -is [Microsoft.PowerShell.Cmdletization.GeneratedTypes.ScheduledTask.CimTrigger] -or $_.CimClass.CimClassName -eq "MSFT_TaskLogonTrigger" }
+        } | ForEach-Object {
+            $task = $_
+            $action = ($task.Actions | Select-Object -First 1).Execute
+            $status = if ($task.State -eq "Disabled") { "Disabled" } else { "Enabled" }
+            [void]$startupItems.Add(@{
+                Name = $task.TaskName; Source = "Scheduled Task (Logon)"; Command = $action
+                Status = $status; Publisher = $task.Author; TaskPath = $task.TaskPath; TaskName = $task.TaskName; Type = "Task"
+            })
+        }
+    } catch {}
+
+    # Populate grid
+    foreach ($item in $startupItems) {
+        $idx = $dg.Rows.Add($item.Name, $item.Source, $item.Command, $item.Status, $item.Publisher)
+        # Color coding
+        if ($item.Status -eq "Enabled") {
+            $dg.Rows[$idx].DefaultCellStyle.ForeColor = [System.Drawing.Color]::LightGreen
+        } else {
+            $dg.Rows[$idx].DefaultCellStyle.ForeColor = [System.Drawing.Color]::Gray
+        }
+    }
+
+    $f.Controls.Add($dg)
+
+    # --- BUTTONS ---
+    $pnlButtons = New-Object System.Windows.Forms.FlowLayoutPanel
+    $pnlButtons.Dock = "Bottom"
+    $pnlButtons.Height = 50
+    $pnlButtons.Padding = New-Object System.Windows.Forms.Padding(10)
+    $pnlButtons.BackColor = [System.Drawing.ColorTranslator]::FromHtml("#252526")
+
+    $btnDisable = New-ThemedButton -Text "Disable" -X 0 -Y 0 -Width 120 -Color "DarkOrange"
+    $btnEnable = New-ThemedButton -Text "Enable" -X 0 -Y 0 -Width 120 -Color "SeaGreen"
+    $btnDelete = New-ThemedButton -Text "Delete" -X 0 -Y 0 -Width 120 -Color "IndianRed"
+    $btnRefresh = New-ThemedButton -Text "Refresh" -X 0 -Y 0 -Width 120 -Color "DimGray"
+    $btnClose = New-ThemedButton -Text "Close" -X 0 -Y 0 -Width 100 -Color "DimGray"
+
+    $btnDisable.Add_Click({
+        if ($dg.SelectedRows.Count -eq 0) { return }
+        $rowIdx = $dg.SelectedRows[0].Index
+        $item = $startupItems[$rowIdx]
+        try {
+            switch ($item.Type) {
+                "Registry" {
+                    $val = (Get-ItemProperty -Path $item.RegPath -Name $item.Name -ErrorAction Stop).$($item.Name)
+                    # Prefix with a marker to "disable" without deleting
+                    Remove-ItemProperty -Path $item.RegPath -Name $item.Name -ErrorAction Stop
+                    $disabledPath = $item.RegPath -replace '\\Run', '\RunDisabled'
+                    if (-not (Test-Path $disabledPath)) { New-Item -Path $disabledPath -Force | Out-Null }
+                    Set-ItemProperty -Path $disabledPath -Name $item.Name -Value $val -ErrorAction Stop
+                    $dg.Rows[$rowIdx].Cells["Status"].Value = "Disabled"
+                    $dg.Rows[$rowIdx].DefaultCellStyle.ForeColor = [System.Drawing.Color]::Gray
+                    $item.Status = "Disabled"
+                }
+                "Folder" {
+                    $disabledDir = Join-Path (Split-Path $item.FilePath) "StartupDisabled"
+                    if (-not (Test-Path $disabledDir)) { New-Item -Path $disabledDir -ItemType Directory -Force | Out-Null }
+                    Move-Item -Path $item.FilePath -Destination $disabledDir -Force -ErrorAction Stop
+                    $item.FilePath = Join-Path $disabledDir (Split-Path $item.FilePath -Leaf)
+                    $dg.Rows[$rowIdx].Cells["Status"].Value = "Disabled"
+                    $dg.Rows[$rowIdx].DefaultCellStyle.ForeColor = [System.Drawing.Color]::Gray
+                    $item.Status = "Disabled"
+                }
+                "Task" {
+                    Disable-ScheduledTask -TaskPath $item.TaskPath -TaskName $item.TaskName -ErrorAction Stop | Out-Null
+                    $dg.Rows[$rowIdx].Cells["Status"].Value = "Disabled"
+                    $dg.Rows[$rowIdx].DefaultCellStyle.ForeColor = [System.Drawing.Color]::Gray
+                    $item.Status = "Disabled"
+                }
+            }
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("Error: $($_.Exception.Message)", "Error") | Out-Null
+        }
+    })
+
+    $btnEnable.Add_Click({
+        if ($dg.SelectedRows.Count -eq 0) { return }
+        $rowIdx = $dg.SelectedRows[0].Index
+        $item = $startupItems[$rowIdx]
+        try {
+            switch ($item.Type) {
+                "Registry" {
+                    $disabledPath = $item.RegPath -replace '\\Run', '\RunDisabled'
+                    if (Test-Path $disabledPath) {
+                        $val = (Get-ItemProperty -Path $disabledPath -Name $item.Name -ErrorAction SilentlyContinue).$($item.Name)
+                        if ($val) {
+                            Remove-ItemProperty -Path $disabledPath -Name $item.Name -ErrorAction SilentlyContinue
+                            Set-ItemProperty -Path $item.RegPath -Name $item.Name -Value $val -ErrorAction Stop
+                        }
+                    }
+                    $dg.Rows[$rowIdx].Cells["Status"].Value = "Enabled"
+                    $dg.Rows[$rowIdx].DefaultCellStyle.ForeColor = [System.Drawing.Color]::LightGreen
+                    $item.Status = "Enabled"
+                }
+                "Folder" {
+                    $parentDir = Split-Path (Split-Path $item.FilePath)
+                    $destPath = Join-Path $parentDir (Split-Path $item.FilePath -Leaf)
+                    Move-Item -Path $item.FilePath -Destination $destPath -Force -ErrorAction Stop
+                    $item.FilePath = $destPath
+                    $dg.Rows[$rowIdx].Cells["Status"].Value = "Enabled"
+                    $dg.Rows[$rowIdx].DefaultCellStyle.ForeColor = [System.Drawing.Color]::LightGreen
+                    $item.Status = "Enabled"
+                }
+                "Task" {
+                    Enable-ScheduledTask -TaskPath $item.TaskPath -TaskName $item.TaskName -ErrorAction Stop | Out-Null
+                    $dg.Rows[$rowIdx].Cells["Status"].Value = "Enabled"
+                    $dg.Rows[$rowIdx].DefaultCellStyle.ForeColor = [System.Drawing.Color]::LightGreen
+                    $item.Status = "Enabled"
+                }
+            }
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("Error: $($_.Exception.Message)", "Error") | Out-Null
+        }
+    })
+
+    $btnDelete.Add_Click({
+        if ($dg.SelectedRows.Count -eq 0) { return }
+        $rowIdx = $dg.SelectedRows[0].Index
+        $item = $startupItems[$rowIdx]
+        $confirm = [System.Windows.Forms.MessageBox]::Show("Delete startup entry '$($item.Name)'?`nThis cannot be undone.", "Confirm Delete", "YesNo", "Warning")
+        if ($confirm -ne "Yes") { return }
+        try {
+            switch ($item.Type) {
+                "Registry" {
+                    Remove-ItemProperty -Path $item.RegPath -Name $item.Name -ErrorAction Stop
+                }
+                "Folder" {
+                    Remove-Item -Path $item.FilePath -Force -ErrorAction Stop
+                }
+                "Task" {
+                    Unregister-ScheduledTask -TaskPath $item.TaskPath -TaskName $item.TaskName -Confirm:$false -ErrorAction Stop
+                }
+            }
+            $dg.Rows.RemoveAt($rowIdx)
+            $startupItems.RemoveAt($rowIdx)
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("Error: $($_.Exception.Message)", "Error") | Out-Null
+        }
+    })
+
+    $btnRefresh.Add_Click({ $f.Close(); Show-StartupManager })
+    $btnClose.Add_Click({ $f.Close() })
+
+    $pnlButtons.Controls.AddRange(@($btnDisable, $btnEnable, $btnDelete, $btnRefresh, $btnClose))
+    $f.Controls.Add($pnlButtons)
+
+    # Status bar
+    $statusLabel = New-Object System.Windows.Forms.Label
+    $statusLabel.Dock = "Bottom"
+    $statusLabel.Height = 25
+    $statusLabel.Text = "  $($startupItems.Count) startup items found"
+    $statusLabel.BackColor = [System.Drawing.ColorTranslator]::FromHtml("#007ACC")
+    $statusLabel.ForeColor = "White"
+    $statusLabel.TextAlign = "MiddleLeft"
+    $f.Controls.Add($statusLabel)
+
+    $f.ShowDialog() | Out-Null
 }
 
 # --- TASK SCHEDULER MANAGER (styled to match Firewall UI) ---
@@ -4746,6 +5156,7 @@ function Show-TaskManager {
                                 <Button Name="btnUtilTrim" Content="Trim SSD" Style="{StaticResource ActionBtn}" ToolTip="Optimize SSD performance"/>
                                 <Button Name="btnUtilMas" Content="MAS Activation" Style="{StaticResource UtilityBtn}" ToolTip="Microsoft Activation Scripts"/>
                                 <Button Name="btnTaskManager" Content="Task Scheduler" Style="{StaticResource ActionBtn}" ToolTip="Manage scheduled tasks"/>
+                                <Button Name="btnStartupManager" Content="Startup Manager" Style="{StaticResource ActionBtn}" ToolTip="View and manage all startup programs (Registry, Startup folder, Scheduled tasks)"/>
                                 <Button Name="btnCtxBuilder" Content="Context Menu" Style="{StaticResource ActionBtn}" ToolTip="Customize right-click menu"/>
                             </WrapPanel>
                         </StackPanel>
@@ -4978,6 +5389,7 @@ Set-ButtonIcon "btnUpdateServices" "M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,
 Set-ButtonIcon "btnDotNetEnable" "M14.6,16.6L19.2,12L14.6,7.4L16,6L22,12L16,18L14.6,16.6M9.4,16.6L4.8,12L9.4,7.4L8,6L2,12L8,18L9.4,16.6Z" "Set .NET RollFwd" "Sets DOTNET_ROLL_FORWARD=LatestMajor (Force apps to use newest .NET)"
 Set-ButtonIcon "btnDotNetDisable" "M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z" "Reset .NET RollFwd" "Removes the DOTNET_ROLL_FORWARD environment variable"
 Set-ButtonIcon "btnTaskManager" "M14,10H2V12H14V10M14,6H2V8H14V6M2,16H10V14H2V16M21.5,11.5L23,13L16,20L11.5,15.5L13,14L16,17L21.5,11.5Z" "Task Scheduler" "View, Enable, Disable, or Delete Windows Scheduled Tasks"
+Set-ButtonIcon "btnStartupManager" "M13,2.03V2.05L13,4.05C17.39,4.59 20.5,8.58 19.96,12.97C19.5,16.61 16.64,19.5 13,19.93V21.93C18.5,21.38 22.5,16.5 21.95,11C21.5,6.25 17.73,2.5 13,2.03M11,2.06C9.05,2.25 7.19,3 5.67,4.26L7.1,5.74C8.22,4.84 9.57,4.26 11,4.06V2.06M4.26,5.67C3,7.19 2.25,9.04 2.05,11H4.05C4.24,9.58 4.8,8.23 5.69,7.1L4.26,5.67M2.06,13C2.26,14.96 3.03,16.81 4.27,18.33L5.69,16.9C4.81,15.77 4.24,14.42 4.06,13H2.06M7.06,18.37L5.67,19.74C7.18,21 9.04,21.79 11,22V20C9.58,19.82 8.23,19.25 7.1,18.37H7.06M13,7H11V13L16.25,16.15L17.25,14.47L13,11.75V7Z" "Startup Manager" "View and manage all programs that run at Windows startup"
 Set-ButtonIcon "btnInstallGpedit" "M6,2C4.89,2 4,2.89 4,4V20A2,2 0 0,0 6,22H18A2,2 0 0,0 20,20V8L14,2H6M6,4H13V9H18V20H6V4M8,12V14H16V12H8M8,16V18H13V16H8Z" "Install Gpedit" "Installs the Group Policy Editor on Windows Home editions"
 Set-ButtonIcon "btnSFC" "M15.5,14L20.5,19L19,20.5L14,15.5V14.71L13.73,14.43C12.59,15.41 11.11,16 9.5,16A6.5,6.5 0 0,1 3,9.5A6.5,6.5 0 0,1 9.5,3A6.5,6.5 0 0,1 16,9.5C16,11.11 15.41,12.59 14.43,13.73L14.71,14H15.5M9.5,14C12,14 14,12 14,9.5C14,7 12,5 9.5,5C7,5 5,7 5,9.5C5,12 7,14 9.5,14Z" "SFC Scan" "Scans system files for corruption and repairs them"
 Set-ButtonIcon "btnDISMCheck" "M22,10V9C22,5.1 18.9,2 15,2C11.1,2 8,5.1 8,9V10H22M19.5,12.5C19.5,11.1 20.6,10 22,10H8V15H19.5V12.5Z" "DISM Check" "Checks the health of the Windows Image (dism /checkhealth)"
@@ -5159,6 +5571,7 @@ $btnUpdateServices = Get-Ctrl "btnUpdateServices"
 $btnDotNetEnable = Get-Ctrl "btnDotNetEnable"
 $btnDotNetDisable = Get-Ctrl "btnDotNetDisable"
 $btnTaskManager = Get-Ctrl "btnTaskManager"
+$btnStartupManager = Get-Ctrl "btnStartupManager"
 $btnInstallGpedit = Get-Ctrl "btnInstallGpedit"
 $btnCtxBuilder = Get-Ctrl "btnCtxBuilder"
 
@@ -5337,6 +5750,7 @@ Add-SearchIndexEntry "btnUpdateServices"    "Restart Update Services"         "b
 Add-SearchIndexEntry "btnDotNetEnable"      "Set .NET RollForward"            "btnTabUtils"
 Add-SearchIndexEntry "btnDotNetDisable"     "Reset .NET RollForward"          "btnTabUtils"
 Add-SearchIndexEntry "btnTaskManager"       "Task Scheduler Manager"          "btnTabUtils"
+Add-SearchIndexEntry "btnStartupManager"    "Startup Manager Programs Boot"   "btnTabUtils"
 Add-SearchIndexEntry "btnInstallGpedit"     "Install Group Policy (Home)"     "btnTabUtils"
 Add-SearchIndexEntry "btnCtxBuilder" "Custom Context Menu Builder" "btnTabUtils"
 
@@ -7183,9 +7597,9 @@ $txtFwSearch.Add_GotFocus({
 })
 $btnFwAdd.Add_Click({ $d=Show-RuleDialog "Add Rule"; if($d){ try{New-NetFirewallRule -DisplayName $d.Name -Direction $d.Direction -Action $d.Action -Protocol $d.Protocol -LocalPort $d.Port -ErrorAction Stop; $btnFwRefresh.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))}catch{[System.Windows.MessageBox]::Show("Err: $_")} } })
 $btnFwEdit.Add_Click({ if($lstFw.SelectedItem){ $d=Show-RuleDialog "Edit" $lstFw.SelectedItem; if($d){ try{Set-NetFirewallRule -Name $lstFw.SelectedItem.Name -Direction $d.Direction -Action $d.Action -Protocol $d.Protocol -LocalPort $d.Port; $btnFwRefresh.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))}catch{[System.Windows.MessageBox]::Show("Err: $_")} } } })
-$btnFwEnable.Add_Click({ if($lstFw.SelectedItem){ Set-NetFirewallRule -Name $lstFw.SelectedItem.Name -Enabled True; $btnFwRefresh.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } })
-$btnFwDisable.Add_Click({ if($lstFw.SelectedItem){ Set-NetFirewallRule -Name $lstFw.SelectedItem.Name -Enabled False; $btnFwRefresh.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } })
-$btnFwDelete.Add_Click({ if($lstFw.SelectedItem){ Remove-NetFirewallRule -Name $lstFw.SelectedItem.Name; $btnFwRefresh.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } })
+$btnFwEnable.Add_Click({ if($lstFw.SelectedItem){ Set-NetFirewallRule -Name $lstFw.SelectedItem.Name -Enabled True -ErrorAction SilentlyContinue; $btnFwRefresh.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } })
+$btnFwDisable.Add_Click({ if($lstFw.SelectedItem){ Set-NetFirewallRule -Name $lstFw.SelectedItem.Name -Enabled False -ErrorAction SilentlyContinue; $btnFwRefresh.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } })
+$btnFwDelete.Add_Click({ if($lstFw.SelectedItem){ Remove-NetFirewallRule -Name $lstFw.SelectedItem.Name -ErrorAction SilentlyContinue; $btnFwRefresh.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) } })
 $btnFwExport.Add_Click({ Invoke-FirewallExport })
 $btnFwImport.Add_Click({ Invoke-FirewallImport; $btnFwRefresh.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
 $btnFwDefaults.Add_Click({ Invoke-FirewallDefaults; $btnFwRefresh.RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent))) })
@@ -7284,11 +7698,12 @@ $btnDotNetDisable.Add_Click({
     Invoke-UiCommand { Set-DotNetRollForward -Mode "Disable" } "Removing .NET roll-forward..."
 })
 $btnTaskManager.Add_Click({ Show-TaskManager })
+$btnStartupManager.Add_Click({ Show-StartupManager })
 $btnInstallGpedit.Add_Click({ Start-GpeditInstall })
 $btnUtilTrim.Add_Click({
     $res = [System.Windows.MessageBox]::Show("Run SSD Trim/ReTrim now? This will optimize all detected SSD volumes.","Trim SSD",[System.Windows.MessageBoxButton]::YesNo,[System.Windows.MessageBoxImage]::Question)
     if ($res -ne "Yes") { return }
-    Start-Process -FilePath "powershell.exe" -ArgumentList '-NoProfile -NoExit -ExecutionPolicy Bypass -Command "Get-PhysicalDisk | Where-Object MediaType -eq ''SSD'' | ForEach-Object { Get-Disk | Where-Object { $_.FriendlyName -eq $_.FriendlyName } | Get-Partition | Get-Volume | Where-Object DriveLetter -ne $null | ForEach-Object { Optimize-Volume -DriveLetter $_.DriveLetter -ReTrim -Verbose } }"' -Verb RunAs -WindowStyle Normal
+    Start-Process -FilePath "powershell.exe" -ArgumentList '-NoProfile -NoExit -ExecutionPolicy Bypass -Command "Get-PhysicalDisk | Where-Object MediaType -eq ''SSD'' | ForEach-Object { $ssdName = $_.FriendlyName; Get-Disk | Where-Object { $_.FriendlyName -eq $ssdName } | Get-Partition | Get-Volume | Where-Object DriveLetter -ne $null | ForEach-Object { Optimize-Volume -DriveLetter $_.DriveLetter -ReTrim -Verbose } }"' -Verb RunAs -WindowStyle Normal
 })
 $btnUtilSysInfo.Add_Click({ Invoke-SystemReports })
 $btnUtilMas.Add_Click({ Invoke-MASActivation })
@@ -7323,6 +7738,8 @@ if ($btnNavDownloads) { $btnNavDownloads.Add_Click({ Show-DownloadStats }) }
 
 # --- PERFORMANCE TWEAKS WITH REVERT ---
 $btnPerfServicesManual.Add_Click({
+    $rpChoice = [System.Windows.MessageBox]::Show("Create a restore point before modifying services?", "Restore Point", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Question)
+    if ($rpChoice -eq "Yes") { $rpOk = New-WmtRestorePoint -Description "WMT Services Optimization"; if (-not $rpOk) { return } }
     Invoke-UiCommand {
         Write-GuiLog "Optimizing services to Manual..."
         $services = @('DiagTrack', 'dmwappushservice', 'MapsBroker', 'lfsvc', 'SharedAccess', 'WbioSrvc', 'WMPNetworkSvc', 'icssvc', 'WpnService', 'PcaSvc', 'SessionEnv', 'TermService', 'UmRdpService', 'RemoteRegistry', 'RemoteAccess', 'shpamsvc', 'TapiSrv', 'TabletInputService', 'lmhosts', 'SNMPTrap', 'WebClient', 'WerSvc', 'Wecsvc', 'SDRSVC', 'fdPHost', 'FDResPub', 'HomeGroupListener', 'HomeGroupProvider', 'upnphost', 'SSDPSRV', 'swprv', 'smphost', 'SysMain', 'TrkWks', 'WMPNetworkSvc', 'WMPNetworkSvc', 'iphlpsvc', 'MSiSCSI', 'WSearch', 'WinRM', 'XblAuthManager', 'XblGameSave', 'XboxNetApiSvc')
@@ -7399,8 +7816,9 @@ $btnPerfEnableMemCompress.Add_Click({
 
 $btnPerfUltimatePower.Add_Click({
     Invoke-UiCommand {
-        powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61
-        powercfg /setactive e9a42b02-d5df-448d-aa00-03f14749eb61
+        $guid = $script:Config.UltimatePowerPlanGuid
+        powercfg -duplicatescheme $guid
+        powercfg /setactive $guid
         Write-GuiLog "Ultimate Performance power plan enabled."
     } "Enabling Ultimate Performance..."
 })
